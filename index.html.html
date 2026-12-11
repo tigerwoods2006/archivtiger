@@ -1,0 +1,547 @@
+
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="theme-color" content="#ffffff">
+<title>ARCHIV</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#fff;color:#111;font-family:Helvetica,Arial,sans-serif;overflow:hidden}
+#viewport{position:fixed;inset:0;overflow:hidden;touch-action:none;cursor:grab}
+#world{position:absolute;width:1px;height:1px;transform-origin:0 0}
+#heading{position:absolute;left:0;top:0;font-size:clamp(55px,12vw,130px);font-weight:700;letter-spacing:-.08em;color:#b9eaf2;white-space:nowrap;user-select:none;pointer-events:none}
+.object{position:absolute;min-width:80px;min-height:35px;user-select:none}
+.note{font-size:20px;line-height:1.45;min-width:100px;max-width:500px;outline:none;white-space:pre-wrap;overflow-wrap:anywhere;cursor:text;user-select:text}
+.note:focus{outline:none}
+.selected{outline:1px dashed #b5dce5;outline-offset:8px}
+.handle{position:absolute;width:18px;height:18px;right:-9px;bottom:-9px;border-radius:50%;background:#b9eaf2;border:2px solid white;cursor:nwse-resize;touch-action:none}
+.move-handle{position:absolute;left:-9px;top:-9px;width:18px;height:18px;border-radius:50%;background:#b9eaf2;cursor:move;touch-action:none}
+img.photo{max-width:400px;max-height:400px;display:block;object-fit:contain;pointer-events:none}
+.table-wrap{background:white}
+table{border-collapse:collapse;font-size:15px}
+td{border:1px solid #bbb;padding:8px;min-width:90px;min-height:30px}
+td[contenteditable=true]{outline:none}
+#controls{position:fixed;right:18px;bottom:22px;z-index:20;display:flex;flex-direction:column;gap:8px;align-items:flex-end}
+.control{border:1px solid #ddd;background:#fff;border-radius:50px;padding:12px 17px;font-size:14px;box-shadow:0 2px 12px #0000000c;color:#222}
+#plus{font-size:25px;width:52px;height:52px;padding:0}
+#menu{display:none;flex-direction:column;gap:7px;align-items:flex-end}
+#menu.open{display:flex}
+#menu button{border:1px solid #ddd;background:#fff;border-radius:30px;padding:11px 16px;font-size:14px}
+#status{position:fixed;left:16px;bottom:15px;font-size:11px;color:#aaa;pointer-events:none}
+#backupPanel{display:none;position:fixed;inset:0;background:#0005;z-index:50;align-items:center;justify-content:center;padding:20px}
+#backupPanel.open{display:flex}
+.panel{background:white;width:min(380px,100%);padding:24px;border-radius:18px;box-shadow:0 10px 40px #0002}
+.panel h2{font-size:22px;margin:0 0 8px}
+.panel p{font-size:14px;color:#666;line-height:1.5}
+.panel button{display:block;width:100%;margin-top:9px;padding:13px;border:1px solid #ddd;border-radius:10px;background:white;font-size:14px;text-align:left}
+.panel button.primary{background:#dff5f8;border-color:#dff5f8}
+#fileInput{display:none}
+#connections{position:absolute;inset:0;pointer-events:none;overflow:visible}
+#connections line{stroke:#b9eaf2;stroke-width:2}
+@media(max-width:600px){
+ .note{font-size:18px;max-width:260px}
+ img.photo{max-width:260px;max-height:300px}
+ #heading{font-size:64px}
+}
+</style>
+</head>
+<body>
+
+<div id="viewport">
+ <div id="world">
+  <svg id="connections"></svg>
+  <div id="heading">ARCHIV</div>
+ </div>
+</div>
+
+<div id="controls">
+ <div id="menu">
+  <button onclick="addNote()">＋ Notiz schreiben</button>
+  <button onclick="document.getElementById('imageInput').click()">＋ Bild hinzufügen</button>
+  <button onclick="addTable()">＋ Tabelle hinzufügen</button>
+  <button onclick="linkMode()">↗ Verbindung erstellen</button>
+  <button onclick="openBackup()">⚙ Sicherheit & Backup</button>
+ </div>
+ <button class="control" id="plus" onclick="toggleMenu()">＋</button>
+</div>
+
+<div id="status">ARCHIV · <span id="saveStatus">wird geladen</span></div>
+<input type="file" id="imageInput" accept="image/*" hidden>
+<input type="file" id="fileInput" accept=".json,application/json" hidden>
+
+<div id="backupPanel">
+ <div class="panel">
+  <h2>Sicherheit & Backup</h2>
+  <p>Deine Inhalte werden automatisch auf diesem Gerät gespeichert. Erstelle zusätzlich regelmäßig ein Backup, damit du sie auch bei Verlust der Browserdaten behalten kannst.</p>
+  <button class="primary" onclick="exportBackup()">↓ Vollständiges Backup exportieren</button>
+  <button onclick="exportText()">↓ Notizen als Textdatei exportieren</button>
+  <button onclick="document.getElementById('fileInput').click()">↑ Backup wiederherstellen</button>
+  <button onclick="closeBackup()">Schließen</button>
+  <p style="font-size:11px">Ein importiertes Backup ersetzt den aktuellen Stand. Exportiere vorher deinen jetzigen Stand, wenn du ihn behalten möchtest.</p>
+ </div>
+</div>
+
+<script>
+const viewport=document.getElementById('viewport');
+const world=document.getElementById('world');
+const statusText=document.getElementById('saveStatus');
+
+let objects=[];
+let connections=[];
+let scale=1, offsetX=window.innerWidth/2, offsetY=window.innerHeight/2;
+let selected=null, linkModeActive=false, linkStart=null;
+let pointers=new Map(), saveTimer=null, db;
+let lastPinchDistance=null;
+
+const DB_NAME='ARCHIV_DATABASE';
+const STORE='archive';
+
+function openDB(){
+ return new Promise((resolve,reject)=>{
+  const request=indexedDB.open(DB_NAME,1);
+  request.onupgradeneeded=()=>{
+   request.result.createObjectStore(STORE);
+  };
+  request.onsuccess=()=>{db=request.result;resolve(db)};
+  request.onerror=()=>reject(request.error);
+ });
+}
+
+async function save(){
+ if(!db)return;
+ try{
+  await new Promise((resolve,reject)=>{
+   const tx=db.transaction(STORE,'readwrite');
+   tx.objectStore(STORE).put({objects,connections},'main');
+   tx.oncomplete=resolve;
+   tx.onerror=()=>reject(tx.error);
+  });
+  statusText.textContent='gespeichert';
+ }catch(e){
+  statusText.textContent='Speichern fehlgeschlagen';
+  console.error(e);
+ }
+}
+
+function scheduleSave(){
+ statusText.textContent='speichert…';
+ clearTimeout(saveTimer);
+ saveTimer=setTimeout(save,500);
+}
+
+async function load(){
+ try{
+  await openDB();
+  const data=await new Promise((resolve,reject)=>{
+   const req=db.transaction(STORE).objectStore(STORE).get('main');
+   req.onsuccess=()=>resolve(req.result);
+   req.onerror=()=>reject(req.error);
+  });
+  if(data){
+   objects=data.objects||[];
+   connections=data.connections||[];
+   objects.forEach(renderObject);
+   renderConnections();
+  }
+  statusText.textContent='bereit';
+ }catch(e){
+  statusText.textContent='lokaler Speicher nicht verfügbar';
+  console.error(e);
+ }
+}
+
+function worldPoint(x,y){
+ return {x:(x-offsetX)/scale,y:(y-offsetY)/scale};
+}
+
+function applyTransform(){
+ world.style.transform=`translate(${offsetX}px,${offsetY}px) scale(${scale})`;
+}
+
+function makeBase(type,x,y,w=200,h=80){
+ return {
+  id:crypto.randomUUID(),
+  type,x,y,w,h,
+  content:''
+ };
+}
+
+function addNote(){
+ const p=worldPoint(innerWidth/2,innerHeight/2);
+ const obj=makeBase('note',p.x-70,p.y-40,220,80);
+ obj.content='';
+ objects.push(obj);
+ renderObject(obj);
+ scheduleSave();
+ toggleMenu(false);
+ const el=document.querySelector(`[data-id="${obj.id}"] .note`);
+ if(el){el.focus();placeCaretAtEnd(el)}
+}
+
+function placeCaretAtEnd(el){
+ const range=document.createRange();
+ range.selectNodeContents(el);
+ range.collapse(false);
+ const selection=window.getSelection();
+ selection.removeAllRanges();
+ selection.addRange(range);
+}
+
+function addImage(data){
+ const p=worldPoint(innerWidth/2,innerHeight/2);
+ const obj=makeBase('image',p.x-100,p.y-80,220,180);
+ obj.content=data;
+ objects.push(obj);
+ renderObject(obj);
+ scheduleSave();
+ toggleMenu(false);
+}
+
+document.getElementById('imageInput').addEventListener('change',e=>{
+ const file=e.target.files[0];
+ if(!file)return;
+ const reader=new FileReader();
+ reader.onload=()=>addImage(reader.result);
+ reader.readAsDataURL(file);
+ e.target.value='';
+});
+
+function addTable(){
+ const p=worldPoint(innerWidth/2,innerHeight/2);
+ const obj=makeBase('table',p.x-100,p.y-50,300,120);
+ obj.content=[
+  ['','', ''],
+  ['','', ''],
+  ['','', '']
+ ];
+ objects.push(obj);
+ renderObject(obj);
+ scheduleSave();
+ toggleMenu(false);
+}
+
+function renderObject(obj){
+ const old=document.querySelector(`[data-id="${obj.id}"]`);
+ if(old)old.remove();
+
+ const el=document.createElement('div');
+ el.className='object';
+ el.dataset.id=obj.id;
+ el.style.left=obj.x+'px';
+ el.style.top=obj.y+'px';
+ el.style.width=obj.w+'px';
+ el.style.minHeight=obj.h+'px';
+
+ const move=document.createElement('div');
+ move.className='move-handle';
+ move.contentEditable='false';
+ move.addEventListener('pointerdown',e=>startObjectDrag(e,obj,el));
+ el.appendChild(move);
+
+ if(obj.type==='note'){
+  const note=document.createElement('div');
+  note.className='note';
+  note.contentEditable='true';
+  note.spellcheck=false;
+  note.textContent=obj.content||'';
+  note.style.width='100%';
+  note.addEventListener('input',()=>{
+   obj.content=note.innerText;
+   scheduleSave();
+  });
+  note.addEventListener('pointerdown',e=>e.stopPropagation());
+  el.appendChild(note);
+ }else if(obj.type==='image'){
+  const img=document.createElement('img');
+  img.className='photo';
+  img.src=obj.content;
+  img.style.width='100%';
+  img.style.maxWidth='100%';
+  img.draggable=false;
+  el.appendChild(img);
+ }else if(obj.type==='table'){
+  const wrap=document.createElement('div');
+  wrap.className='table-wrap';
+  const table=document.createElement('table');
+  obj.content.forEach((row,ri)=>{
+   const tr=document.createElement('tr');
+   row.forEach((value,ci)=>{
+    const td=document.createElement('td');
+    td.contentEditable='true';
+    td.textContent=value;
+    td.addEventListener('input',()=>{
+     obj.content[ri][ci]=td.innerText;
+     scheduleSave();
+    });
+    td.addEventListener('pointerdown',e=>e.stopPropagation());
+    tr.appendChild(td);
+   });
+   table.appendChild(tr);
+  });
+  wrap.appendChild(table);
+  el.appendChild(wrap);
+ }
+
+ const resize=document.createElement('div');
+ resize.className='handle';
+ resize.contentEditable='false';
+ resize.addEventListener('pointerdown',e=>startResize(e,obj,el));
+ el.appendChild(resize);
+
+ el.addEventListener('click',e=>{
+  if(linkModeActive){
+   e.stopPropagation();
+   connect(obj);
+  }else{
+   selectObject(obj,el);
+  }
+ });
+ world.appendChild(el);
+}
+
+function selectObject(obj,el){
+ document.querySelectorAll('.selected').forEach(n=>n.classList.remove('selected'));
+ selected=obj;
+ el.classList.add('selected');
+}
+
+function startObjectDrag(e,obj,el){
+ e.preventDefault();
+ e.stopPropagation();
+ selectObject(obj,el);
+ const startX=e.clientX,startY=e.clientY;
+ const ox=obj.x,oy=obj.y;
+ el.setPointerCapture(e.pointerId);
+ function move(ev){
+  obj.x=ox+(ev.clientX-startX)/scale;
+  obj.y=oy+(ev.clientY-startY)/scale;
+  el.style.left=obj.x+'px';
+  el.style.top=obj.y+'px';
+  renderConnections();
+ }
+ function end(){
+  el.removeEventListener('pointermove',move);
+  el.removeEventListener('pointerup',end);
+  scheduleSave();
+ }
+ el.addEventListener('pointermove',move);
+ el.addEventListener('pointerup',end);
+}
+
+function startResize(e,obj,el){
+ e.preventDefault();
+ e.stopPropagation();
+ const sx=e.clientX,sy=e.clientY,sw=obj.w,sh=obj.h;
+ el.setPointerCapture(e.pointerId);
+ function move(ev){
+  obj.w=Math.max(80,sw+(ev.clientX-sx)/scale);
+  obj.h=Math.max(35,sh+(ev.clientY-sy)/scale);
+  el.style.width=obj.w+'px';
+  el.style.minHeight=obj.h+'px';
+ }
+ function end(){
+  el.removeEventListener('pointermove',move);
+  el.removeEventListener('pointerup',end);
+  scheduleSave();
+ }
+ el.addEventListener('pointermove',move);
+ el.addEventListener('pointerup',end);
+}
+
+function linkMode(){
+ linkModeActive=!linkModeActive;
+ linkStart=null;
+ alert(linkModeActive?'Verbindungsmodus: Tippe zwei Objekte nacheinander an.':'Verbindungsmodus beendet.');
+ toggleMenu(false);
+}
+
+function connect(obj){
+ if(!linkStart){
+  linkStart=obj.id;
+ }else if(linkStart!==obj.id){
+  connections.push({from:linkStart,to:obj.id});
+  linkStart=null;
+  linkModeActive=false;
+  renderConnections();
+  scheduleSave();
+ }
+}
+
+function renderConnections(){
+ const svg=document.getElementById('connections');
+ svg.innerHTML='';
+ connections.forEach(c=>{
+  const a=objects.find(o=>o.id===c.from);
+  const b=objects.find(o=>o.id===c.to);
+  if(!a||!b)return;
+  const line=document.createElementNS('http://www.w3.org/2000/svg','line');
+  line.setAttribute('x1',a.x+a.w/2);
+  line.setAttribute('y1',a.y+a.h/2);
+  line.setAttribute('x2',b.x+b.w/2);
+  line.setAttribute('y2',b.y+b.h/2);
+  svg.appendChild(line);
+ });
+}
+
+let panStart=null;
+viewport.addEventListener('pointerdown',e=>{
+ pointers.set(e.pointerId,{x:e.clientX,y:e.clientY});
+ if(pointers.size===2){
+  const pts=[...pointers.values()];
+  lastPinchDistance=Math.hypot(pts[0].x-pts[1].x,pts[0].y-pts[1].y);
+  panStart=null;
+  return;
+ }
+ if(e.target===viewport||e.target===world||e.target.id==='connections'){
+  panStart={x:e.clientX,y:e.clientY,ox:offsetX,oy:offsetY};
+ }
+});
+
+viewport.addEventListener('pointermove',e=>{
+ if(!pointers.has(e.pointerId))return;
+ pointers.set(e.pointerId,{x:e.clientX,y:e.clientY});
+ if(pointers.size===2){
+  const pts=[...pointers.values()];
+  const d=Math.hypot(pts[0].x-pts[1].x,pts[0].y-pts[1].y);
+  if(lastPinchDistance){
+   const factor=d/lastPinchDistance;
+   const oldScale=scale;
+   scale=Math.min(3,Math.max(.25,scale*factor));
+   const centerX=(pts[0].x+pts[1].x)/2;
+   const centerY=(pts[0].y+pts[1].y)/2;
+   offsetX=centerX-(centerX-offsetX)*(scale/oldScale);
+   offsetY=centerY-(centerY-offsetY)*(scale/oldScale);
+   applyTransform();
+  }
+  lastPinchDistance=d;
+  return;
+ }
+ if(panStart){
+  offsetX=panStart.ox+(e.clientX-panStart.x);
+  offsetY=panStart.oy+(e.clientY-panStart.y);
+  applyTransform();
+ }
+});
+
+function endPointer(e){
+ pointers.delete(e.pointerId);
+ if(pointers.size<2)lastPinchDistance=null;
+ if(pointers.size===0)panStart=null;
+}
+viewport.addEventListener('pointerup',endPointer);
+viewport.addEventListener('pointercancel',endPointer);
+
+viewport.addEventListener('wheel',e=>{
+ e.preventDefault();
+ const old=scale;
+ scale=Math.min(3,Math.max(.25,scale*(e.deltaY<0?1.1:.9)));
+ offsetX=e.clientX-(e.clientX-offsetX)*(scale/old);
+ offsetY=e.clientY-(e.clientY-offsetY)*(scale/old);
+ applyTransform();
+},{passive:false});
+
+function toggleMenu(force){
+ const menu=document.getElementById('menu');
+ if(force===false)menu.classList.remove('open');
+ else menu.classList.toggle('open');
+}
+
+function openBackup(){
+ document.getElementById('backupPanel').classList.add('open');
+ toggleMenu(false);
+}
+function closeBackup(){
+ document.getElementById('backupPanel').classList.remove('open');
+}
+
+function downloadFile(filename,content,type){
+ const blob=new Blob([content],{type});
+ const url=URL.createObjectURL(blob);
+ const a=document.createElement('a');
+ a.href=url;
+ a.download=filename;
+ document.body.appendChild(a);
+ a.click();
+ a.remove();
+ setTimeout(()=>URL.revokeObjectURL(url),2000);
+}
+
+function exportBackup(){
+ const backup={
+  app:'ARCHIV',
+  version:1,
+  exportedAt:new Date().toISOString(),
+  objects,
+  connections
+ };
+ downloadFile('ARCHIV-Backup-'+new Date().toISOString().slice(0,10)+'.json',
+  JSON.stringify(backup,null,2),'application/json');
+}
+
+function exportText(){
+ const notes=objects.filter(o=>o.type==='note');
+ let output='ARCHIV - NOTIZEN\n';
+ output+='Export: '+new Date().toLocaleString('de-DE')+'\n\n';
+ notes.forEach((n,i)=>{
+  output+='NOTIZ '+(i+1)+'\n';
+  output+=n.content+'\n\n--------------------\n\n';
+ });
+ downloadFile('ARCHIV-Notizen.txt',output,'text/plain;charset=utf-8');
+}
+
+document.getElementById('fileInput').addEventListener('change',async e=>{
+ const file=e.target.files[0];
+ if(!file)return;
+ try{
+  const data=JSON.parse(await file.text());
+  if(data.app!=='ARCHIV'||!Array.isArray(data.objects)||!Array.isArray(data.connections)){
+   throw new Error('Ungültiges ARCHIV-Backup');
+  }
+  if(!confirm('Das aktuelle ARCHIV wird durch dieses Backup ersetzt. Fortfahren?'))return;
+  objects=data.objects;
+  connections=data.connections;
+  document.querySelectorAll('.object').forEach(el=>el.remove());
+  objects.forEach(renderObject);
+  renderConnections();
+  await save();
+  closeBackup();
+  alert('Backup erfolgreich wiederhergestellt.');
+ }catch(err){
+  alert('Das Backup konnte nicht gelesen werden: '+err.message);
+ }
+ e.target.value='';
+});
+
+document.addEventListener('keydown',e=>{
+ if(e.key==='Escape'){
+  closeBackup();
+  toggleMenu(false);
+  linkModeActive=false;
+ }
+ if((e.key==='Backspace'||e.key==='Delete')&&selected&&
+   !['INPUT','TEXTAREA'].includes(document.activeElement.tagName)&&
+   !document.activeElement.isContentEditable){
+  if(!confirm('Dieses Objekt wirklich löschen?'))return;
+  objects=objects.filter(o=>o.id!==selected.id);
+  connections=connections.filter(c=>c.from!==selected.id&&c.to!==selected.id);
+  document.querySelector(`[data-id="${selected.id}"]`)?.remove();
+  selected=null;
+  renderConnections();
+  scheduleSave();
+ }
+});
+
+document.addEventListener('pointerdown',e=>{
+ if(!e.target.closest('.object')&&!e.target.closest('#controls')){
+  document.querySelectorAll('.selected').forEach(n=>n.classList.remove('selected'));
+  selected=null;
+ }
+});
+
+applyTransform();
+load();
+</script>
+</body>
+</html>
